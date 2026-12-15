@@ -117,6 +117,29 @@ func TestBelowMinListingDoesNotResetOrAdvance(t *testing.T) {
 	}
 }
 
+// Copilot review on PR #2: min 2, grace 3, listings {b,c} {b,c} {a} {b,c}.
+// a is present in the below-min listing, so its streak restarts and it must
+// not be pruned on the fourth listing.
+func TestBelowMinListingResetsPresentMembers(t *testing.T) {
+	g := NewPruneGuard(2, 3)
+	managed := []string{hub, ae2, nane2}
+	without := desired(hub, nane2)
+	g.SecretsToPrune(managed, without)
+	g.SecretsToPrune(managed, without)
+	if got := g.SecretsToPrune(managed, desired(ae2)); got != nil {
+		t.Fatalf("below-min listing: got %v, want nothing pruned", got)
+	}
+	if _, ok := g.missing[ae2]; ok {
+		t.Fatalf("below-min listing containing %s did not reset its counter: %v", ae2, g.missing)
+	}
+	if got := g.SecretsToPrune(managed, without); got != nil {
+		t.Fatalf("first absence after reappearing: got %v, want nothing pruned", got)
+	}
+	if g.missing[ae2] != 1 {
+		t.Fatalf("counter after reappearing: got %d, want 1", g.missing[ae2])
+	}
+}
+
 func TestForgetAndOutOfBandDeletionClearCounters(t *testing.T) {
 	g := NewPruneGuard(1, 1)
 	without := desired(hub, nane2, mon)

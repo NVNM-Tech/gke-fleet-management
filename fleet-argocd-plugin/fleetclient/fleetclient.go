@@ -372,7 +372,8 @@ func (c *FleetSync) pruneSecrets(ctx context.Context, clientset kubernetes.Inter
 //   - the listing holds at least MinMemberships memberships, and
 //   - its membership has been absent from GraceCycles consecutive listings.
 //
-// A listing below MinMemberships neither prunes nor advances any counter.
+// A listing below MinMemberships never prunes and never advances a counter;
+// it only resets the counters of memberships it contains.
 // Listings that report unreachable locations never reach the guard: Refresh
 // returns an error before reconciling.
 type PruneGuard struct {
@@ -404,6 +405,11 @@ func NewPruneGuard(minMemberships, graceCycles int) *PruneGuard {
 // current membership listing.
 func (g *PruneGuard) SecretsToPrune(managed []string, desired map[string]string) []string {
 	if len(desired) < g.MinMemberships {
+		// A membership present in this listing exists, so its absence streak ends
+		// even though the listing is too small to prune from.
+		for name := range desired {
+			delete(g.missing, name)
+		}
 		fmt.Printf("Skipping prune: listing has %d membership(s), below MIN_MEMBERSHIPS=%d\n", len(desired), g.MinMemberships)
 		return nil
 	}

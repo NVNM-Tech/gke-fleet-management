@@ -59,18 +59,26 @@ func main() {
 }
 
 // intFromEnv returns the integer value of env var name, or def when it is unset.
-// A set but non-integer value is fatal, so a typo cannot silently fall back to a
-// weaker prune guard.
+// A set but non-integer value, empty included, is fatal, so a typo cannot
+// silently fall back to a weaker prune guard.
 func intFromEnv(name string, def int) int {
+	v, err := parseIntEnv(name, def)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return v
+}
+
+func parseIntEnv(name string, def int) (int, error) {
 	raw, ok := os.LookupEnv(name)
-	if !ok || raw == "" {
-		return def
+	if !ok {
+		return def, nil
 	}
 	v, err := strconv.Atoi(raw)
 	if err != nil {
-		log.Fatalf("ENV var %s=%q is not an integer: %v", name, raw, err)
+		return 0, fmt.Errorf("ENV var %s=%q is not an integer: %w", name, raw, err)
 	}
-	return v
+	return v, nil
 }
 
 // PluginRequest is the request object sent to the plugin generator service.

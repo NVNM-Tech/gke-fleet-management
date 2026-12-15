@@ -83,11 +83,12 @@ listing from triggering that:
 | Check | Behaviour |
 | --- | --- |
 | Unreachable locations | If `ListMemberships` or `ListMembershipBindings` reports `unreachable` locations, the reconcile is aborted: no apply, no prune, cache unchanged. Upstream GoogleCloudPlatform/gke-fleet-management#113. |
-| `MIN_MEMBERSHIPS` (default `1`) | If the listing holds fewer memberships, nothing is pruned and no absence counter advances. Set it to the fleet's membership count. |
+| `MIN_MEMBERSHIPS` (default `1`) | If the listing holds fewer memberships, nothing is pruned and no absence counter advances; memberships it does hold have their counters reset. Set it to the fleet's membership count. |
 | `PRUNE_GRACE_CYCLES` (default `3`) | A Secret is deleted only after its membership is absent from this many consecutive listings (one listing per 10s). |
 
 Set them in the `argocd-fleet-sync` ConfigMap, which the Deployment loads with
-`envFrom`. A value that is set but is not an integer stops the plugin at start.
+`envFrom`. A value that is set but is not an integer, empty included, stops the
+plugin at start.
 Decommissioning a cluster therefore needs `MIN_MEMBERSHIPS` lowered in the same
 change that removes its membership.
 
