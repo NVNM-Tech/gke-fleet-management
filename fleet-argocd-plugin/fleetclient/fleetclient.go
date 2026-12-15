@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"text/template"
 	"time"
@@ -35,6 +36,13 @@ const (
 	reconcileInterval = 10 * time.Second
 	// Template for the Kubernetes Secret name, {{.MembershipID}}.{{.Region}}.{{.ProjectNum}}.
 	clusterSecretNameTemplate = "%s.%s.%s"
+	// Annotation that marks a cluster Secret as owned (and prunable) by this plugin.
+	// Must match the annotation in clusterSecretTemplate.
+	managedByAnnotation = "fleet.gke.io/managed-by-fleet-plugin"
+	// Default MIN_MEMBERSHIPS: an empty listing never prunes.
+	DefaultMinMemberships = 1
+	// Default PRUNE_GRACE_CYCLES: 3 consecutive listings, about 30s at reconcileInterval.
+	DefaultPruneGraceCycles = 3
 	// Template for the Kubernetes Secret manifest.
 	clusterSecretTemplate = `
 apiVersion: v1
@@ -77,17 +85,28 @@ type FleetSync struct {
 	MembershipTenancyMapCache map[string][]string
 	// A cached map from Scope IDs to a list of Membership full resource names.
 	ScopeTenancyMapCache map[string][]string
+	// Gates deletion of cluster Secrets whose membership is missing from a listing.
+	pruneGuard *PruneGuard
+	// Distinct memberships returned by the last successful ListMemberships.
+	// MembershipTenancyMapCache can be larger: bindings add their memberships too.
+	listedMemberships int
 }
 
 // NewFleetSync creates a new FleetSync and starts its periodical reconciliation.
-func NewFleetSync(ctx context.Context, projectNum string) (*FleetSync, error) {
+// guard decides when a cluster Secret whose membership is absent from the
+// Fleet listing may be deleted.
+func NewFleetSync(ctx context.Context, projectNum string, guard *PruneGuard) (*FleetSync, error) {
 	service, err := fleet.NewService(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if guard == nil {
+		guard = NewPruneGuard(DefaultMinMemberships, DefaultPruneGraceCycles)
+	}
 	c := &FleetSync{
 		svc:        service,
 		ProjectNum: projectNum,
+		pruneGuard: guard,
 	}
 
 	// Build the initial fleet topology before handling RPCs.
@@ -213,9 +232,15 @@ func (c *FleetSync) Refresh(ctx context.Context) error {
 		scopeTenancyMap[scope] = append(scopeTenancyMap[scope], membership)
 	}
 
+	listed := make(map[string]struct{}, len(mems))
+	for _, mem := range mems {
+		listed[mem.Name] = struct{}{}
+	}
+
 	// Refresh cache.
 	c.MembershipTenancyMapCache = memTenancyMap
 	c.ScopeTenancyMapCache = scopeTenancyMap
+	c.listedMemberships = len(listed)
 
 	// Update cluster Secrets.
 	if err := c.reconcileClusterSecrets(ctx); err != nil {
@@ -225,46 +250,36 @@ func (c *FleetSync) Refresh(ctx context.Context) error {
 }
 
 func (c *FleetSync) reconcileClusterSecrets(ctx context.Context) error {
-	// Create a Kubernetes clientset to apply resources.
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		return fmt.Errorf("failed to get in cluster config: %w", err)
-	}
-	clientset, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		return fmt.Errorf("failed to create Kubernetes clientset: %w", err)
-	}
-
 	// Construct a map of cluster secrets, from name to manifest.
 	clusterSecrets := make(map[string]string)
 	for membership := range c.MembershipTenancyMapCache {
 		parts := strings.Split(membership, "/")
-        region := parts[3]
-        membershipID := parts[5]
+		region := parts[3]
+		membershipID := parts[5]
 		clusterType := "unknown"
-        switch {
-        case strings.HasSuffix(membershipID, "-auto"):
-            clusterType = "auto"
-        case strings.HasSuffix(membershipID, "-std"):
-            clusterType = "std"
-        default:
-            seg := strings.Split(membershipID, "-")
-            if len(seg) > 0 {
-                clusterType = seg[len(seg)-1]
-            }
-        }		
+		switch {
+		case strings.HasSuffix(membershipID, "-auto"):
+			clusterType = "auto"
+		case strings.HasSuffix(membershipID, "-std"):
+			clusterType = "std"
+		default:
+			seg := strings.Split(membershipID, "-")
+			if len(seg) > 0 {
+				clusterType = seg[len(seg)-1]
+			}
+		}
 		secretName := fmt.Sprintf(clusterSecretNameTemplate, parts[5], parts[3], c.ProjectNum)
 		param := struct {
 			Name              string
 			ConnectGatewayURL string
-            Region            string
-            ClusterName       string
+			Region            string
+			ClusterName       string
 			ClusterType       string
 		}{
 			Name:              secretName,
 			ConnectGatewayURL: connectGatewayURL(c.ProjectNum, parts[3], parts[5]),
-            Region:            region,
-            ClusterName:       membershipID,
+			Region:            region,
+			ClusterName:       membershipID,
 			ClusterType:       clusterType,
 		}
 		tmpl, err := template.New("secret").Parse(clusterSecretTemplate)
@@ -281,6 +296,21 @@ func (c *FleetSync) reconcileClusterSecrets(ctx context.Context) error {
 	}
 	fmt.Printf("Reconciling Cluster Secrets: %v\n", clusterSecrets)
 
+	// Record presence before any Kubernetes call: if a call below fails, this
+	// listing's evidence that these memberships exist must still end their
+	// absence streaks.
+	c.pruneGuard.Observe(clusterSecrets)
+
+	// Create a Kubernetes clientset to apply resources.
+	config, err := rest.InClusterConfig()
+	if err != nil {
+		return fmt.Errorf("failed to get in cluster config: %w", err)
+	}
+	clientset, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		return fmt.Errorf("failed to create Kubernetes clientset: %w", err)
+	}
+
 	// Apply the Secret to the cluster.
 	err = applySecrets(ctx, clientset, clusterSecrets)
 	if err != nil {
@@ -288,10 +318,10 @@ func (c *FleetSync) reconcileClusterSecrets(ctx context.Context) error {
 	}
 
 	// Prune cluster secrets that are no longer existing in the Fleet.
-	return pruneSecrets(ctx, clientset, clusterSecrets)
+	return c.pruneSecrets(ctx, clientset, clusterSecrets)
 }
 
-func applySecrets(ctx context.Context, clientset *kubernetes.Clientset, clusterSecrets map[string]string) error {
+func applySecrets(ctx context.Context, clientset kubernetes.Interface, clusterSecrets map[string]string) error {
 	secretsClient := clientset.CoreV1().Secrets("argocd")
 	for _, manifest := range clusterSecrets {
 		secret, err := secretFromManifest(manifest)
@@ -314,7 +344,7 @@ func applySecrets(ctx context.Context, clientset *kubernetes.Clientset, clusterS
 	return nil
 }
 
-func pruneSecrets(ctx context.Context, clientset *kubernetes.Clientset, clusterSecrets map[string]string) error {
+func (c *FleetSync) pruneSecrets(ctx context.Context, clientset kubernetes.Interface, clusterSecrets map[string]string) error {
 	secretsClient := clientset.CoreV1().Secrets("argocd")
 	listOptions := metav1.ListOptions{
 		LabelSelector: "argocd.argoproj.io/secret-type=cluster",
@@ -325,21 +355,120 @@ func pruneSecrets(ctx context.Context, clientset *kubernetes.Clientset, clusterS
 		return fmt.Errorf("failed to list secrets: %w", err)
 	}
 
+	var managed []string
 	for _, secret := range existingSecrets.Items {
 		// Skip secrets that are not managed by the fleet plugin.
-		if secret.Annotations["fleet.gke.io/managed-by-fleet-plugin"] != "true" {
+		if secret.Annotations[managedByAnnotation] != "true" {
 			continue
 		}
-		if _, exists := clusterSecrets[secret.Name]; !exists {
-			// Secret no longer corresponds to a membership, delete it.
-			err := secretsClient.Delete(ctx, secret.Name, metav1.DeleteOptions{})
-			if err != nil {
-				return fmt.Errorf("failed to delete secret: %w", err)
-			}
+		managed = append(managed, secret.Name)
+	}
+
+	for _, name := range c.pruneGuard.SecretsToPrune(managed, clusterSecrets, c.listedMemberships) {
+		// Secret has been absent from every listing for the grace period, delete it.
+		fmt.Printf("Pruning cluster secret %s: membership absent for %d consecutive listings\n", name, c.pruneGuard.GraceCycles)
+		err := secretsClient.Delete(ctx, name, metav1.DeleteOptions{})
+		if err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete secret: %w", err)
 		}
+		c.pruneGuard.Forget(name)
 	}
 
 	fmt.Println("Successfully pruned Secrets.")
+	return nil
+}
+
+// PruneGuard decides which fleet-managed cluster Secrets may be deleted.
+//
+// Deleting a cluster Secret makes every ApplicationSet cluster generator drop
+// that cluster, which deletes the generated Applications. A Secret is therefore
+// only deleted when:
+//   - the listing holds at least MinMemberships memberships, and
+//   - its membership has been absent from GraceCycles consecutive listings.
+//
+// A listing whose ListMemberships count is below MinMemberships never prunes
+// and never advances a counter; it only resets the counters of memberships it
+// contains.
+// Listings that report unreachable locations never reach the guard: Refresh
+// returns an error before reconciling.
+type PruneGuard struct {
+	MinMemberships int
+	GraceCycles    int
+	// Consecutive listings in which each managed Secret's membership was absent.
+	missing map[string]int
+}
+
+// NewPruneGuard returns a guard. minMemberships < 1 is raised to 1, so an empty
+// listing never prunes; graceCycles < 1 is raised to 1 (prune on first absence).
+func NewPruneGuard(minMemberships, graceCycles int) *PruneGuard {
+	if minMemberships < 1 {
+		minMemberships = 1
+	}
+	if graceCycles < 1 {
+		graceCycles = 1
+	}
+	return &PruneGuard{
+		MinMemberships: minMemberships,
+		GraceCycles:    graceCycles,
+		missing:        make(map[string]int),
+	}
+}
+
+// Observe ends the absence streak of every Secret in desired. It only clears
+// counters, so it is safe to call before Kubernetes reconciliation.
+func (g *PruneGuard) Observe(desired map[string]string) {
+	for name := range desired {
+		delete(g.missing, name)
+	}
+}
+
+// SecretsToPrune records one listing and returns the managed Secrets that are
+// due for deletion. managed holds the names of the fleet-managed cluster
+// Secrets that exist; desired is keyed by the Secret names built from the
+// current listing, binding-only memberships included. listedMemberships is
+// the number of memberships ListMemberships returned, and is what
+// MinMemberships gates on: binding-only memberships do not count.
+func (g *PruneGuard) SecretsToPrune(managed []string, desired map[string]string, listedMemberships int) []string {
+	// A membership present in this listing exists, so its absence streak ends
+	// even when the listing is too small to prune from.
+	g.Observe(desired)
+	if listedMemberships < g.MinMemberships {
+		fmt.Printf("Skipping prune: ListMemberships returned %d membership(s), below MIN_MEMBERSHIPS=%d\n", listedMemberships, g.MinMemberships)
+		return nil
+	}
+
+	next := make(map[string]int, len(managed))
+	var due []string
+	for _, name := range managed {
+		if _, ok := desired[name]; ok {
+			continue
+		}
+		count := g.missing[name] + 1
+		next[name] = count
+		if count >= g.GraceCycles {
+			due = append(due, name)
+		} else {
+			fmt.Printf("Cluster secret %s: membership absent %d/%d listings, not pruning yet\n", name, count, g.GraceCycles)
+		}
+	}
+	// Secrets present again, or deleted out of band, drop out of the map here.
+	g.missing = next
+	sort.Strings(due)
+	return due
+}
+
+// Forget clears the absence counter of a Secret after it is deleted.
+func (g *PruneGuard) Forget(name string) {
+	delete(g.missing, name)
+}
+
+// errIfUnreachable fails a listing that GKE Hub could not complete. A
+// locations/- list omits every resource in an unreachable location without
+// returning an error, which would read as those memberships being removed.
+func errIfUnreachable(api string, unreachable []string) error {
+	if len(unreachable) > 0 {
+		return fmt.Errorf("fleet API %s reported unreachable location(s): %v; halting reconcile to prevent unintended deletions", api, unreachable)
+	}
 	return nil
 }
 
@@ -369,6 +498,9 @@ func (c *FleetSync) listMemberships(ctx context.Context, project string) ([]*fle
 	parent := fmt.Sprintf("projects/%s/locations/-", project)
 	call := c.svc.Projects.Locations.Memberships.List(parent)
 	err := call.Pages(ctx, func(resp *fleet.ListMembershipsResponse) error {
+		if err := errIfUnreachable("ListMemberships", resp.Unreachable); err != nil {
+			return err
+		}
 		ret = append(ret, resp.Resources...)
 		return nil
 	})
@@ -399,6 +531,9 @@ func (c *FleetSync) listMembershipBindings(ctx context.Context, project string) 
 	parent := fmt.Sprintf("projects/%s/locations/-/memberships/-", project)
 	call := c.svc.Projects.Locations.Memberships.Bindings.List(parent)
 	err := call.Pages(ctx, func(resp *fleet.ListMembershipBindingsResponse) error {
+		if err := errIfUnreachable("ListMembershipBindings", resp.Unreachable); err != nil {
+			return err
+		}
 		ret = append(ret, resp.MembershipBindings...)
 		return nil
 	})
