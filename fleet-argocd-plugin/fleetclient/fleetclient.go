@@ -87,6 +87,9 @@ type FleetSync struct {
 	ScopeTenancyMapCache map[string][]string
 	// Gates deletion of cluster Secrets whose membership is missing from a listing.
 	pruneGuard *PruneGuard
+	// Distinct memberships returned by the last successful ListMemberships.
+	// MembershipTenancyMapCache can be larger: bindings add their memberships too.
+	listedMemberships int
 }
 
 // NewFleetSync creates a new FleetSync and starts its periodical reconciliation.
@@ -229,9 +232,15 @@ func (c *FleetSync) Refresh(ctx context.Context) error {
 		scopeTenancyMap[scope] = append(scopeTenancyMap[scope], membership)
 	}
 
+	listed := make(map[string]struct{}, len(mems))
+	for _, mem := range mems {
+		listed[mem.Name] = struct{}{}
+	}
+
 	// Refresh cache.
 	c.MembershipTenancyMapCache = memTenancyMap
 	c.ScopeTenancyMapCache = scopeTenancyMap
+	c.listedMemberships = len(listed)
 
 	// Update cluster Secrets.
 	if err := c.reconcileClusterSecrets(ctx); err != nil {
@@ -241,16 +250,6 @@ func (c *FleetSync) Refresh(ctx context.Context) error {
 }
 
 func (c *FleetSync) reconcileClusterSecrets(ctx context.Context) error {
-	// Create a Kubernetes clientset to apply resources.
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		return fmt.Errorf("failed to get in cluster config: %w", err)
-	}
-	clientset, err := kubernetes.NewForConfig(config)
-	if err != nil {
-		return fmt.Errorf("failed to create Kubernetes clientset: %w", err)
-	}
-
 	// Construct a map of cluster secrets, from name to manifest.
 	clusterSecrets := make(map[string]string)
 	for membership := range c.MembershipTenancyMapCache {
@@ -296,6 +295,21 @@ func (c *FleetSync) reconcileClusterSecrets(ctx context.Context) error {
 		clusterSecrets[secretName] = secretManifest.String()
 	}
 	fmt.Printf("Reconciling Cluster Secrets: %v\n", clusterSecrets)
+
+	// Record presence before any Kubernetes call: if a call below fails, this
+	// listing's evidence that these memberships exist must still end their
+	// absence streaks.
+	c.pruneGuard.Observe(clusterSecrets)
+
+	// Create a Kubernetes clientset to apply resources.
+	config, err := rest.InClusterConfig()
+	if err != nil {
+		return fmt.Errorf("failed to get in cluster config: %w", err)
+	}
+	clientset, err := kubernetes.NewForConfig(config)
+	if err != nil {
+		return fmt.Errorf("failed to create Kubernetes clientset: %w", err)
+	}
 
 	// Apply the Secret to the cluster.
 	err = applySecrets(ctx, clientset, clusterSecrets)
@@ -350,7 +364,7 @@ func (c *FleetSync) pruneSecrets(ctx context.Context, clientset kubernetes.Inter
 		managed = append(managed, secret.Name)
 	}
 
-	for _, name := range c.pruneGuard.SecretsToPrune(managed, clusterSecrets) {
+	for _, name := range c.pruneGuard.SecretsToPrune(managed, clusterSecrets, c.listedMemberships) {
 		// Secret has been absent from every listing for the grace period, delete it.
 		fmt.Printf("Pruning cluster secret %s: membership absent for %d consecutive listings\n", name, c.pruneGuard.GraceCycles)
 		err := secretsClient.Delete(ctx, name, metav1.DeleteOptions{})
@@ -372,8 +386,9 @@ func (c *FleetSync) pruneSecrets(ctx context.Context, clientset kubernetes.Inter
 //   - the listing holds at least MinMemberships memberships, and
 //   - its membership has been absent from GraceCycles consecutive listings.
 //
-// A listing below MinMemberships never prunes and never advances a counter;
-// it only resets the counters of memberships it contains.
+// A listing whose ListMemberships count is below MinMemberships never prunes
+// and never advances a counter; it only resets the counters of memberships it
+// contains.
 // Listings that report unreachable locations never reach the guard: Refresh
 // returns an error before reconciling.
 type PruneGuard struct {
@@ -399,18 +414,26 @@ func NewPruneGuard(minMemberships, graceCycles int) *PruneGuard {
 	}
 }
 
+// Observe ends the absence streak of every Secret in desired. It only clears
+// counters, so it is safe to call before Kubernetes reconciliation.
+func (g *PruneGuard) Observe(desired map[string]string) {
+	for name := range desired {
+		delete(g.missing, name)
+	}
+}
+
 // SecretsToPrune records one listing and returns the managed Secrets that are
 // due for deletion. managed holds the names of the fleet-managed cluster
 // Secrets that exist; desired is keyed by the Secret names built from the
-// current membership listing.
-func (g *PruneGuard) SecretsToPrune(managed []string, desired map[string]string) []string {
-	if len(desired) < g.MinMemberships {
-		// A membership present in this listing exists, so its absence streak ends
-		// even though the listing is too small to prune from.
-		for name := range desired {
-			delete(g.missing, name)
-		}
-		fmt.Printf("Skipping prune: listing has %d membership(s), below MIN_MEMBERSHIPS=%d\n", len(desired), g.MinMemberships)
+// current listing, binding-only memberships included. listedMemberships is
+// the number of memberships ListMemberships returned, and is what
+// MinMemberships gates on: binding-only memberships do not count.
+func (g *PruneGuard) SecretsToPrune(managed []string, desired map[string]string, listedMemberships int) []string {
+	// A membership present in this listing exists, so its absence streak ends
+	// even when the listing is too small to prune from.
+	g.Observe(desired)
+	if listedMemberships < g.MinMemberships {
+		fmt.Printf("Skipping prune: ListMemberships returned %d membership(s), below MIN_MEMBERSHIPS=%d\n", listedMemberships, g.MinMemberships)
 		return nil
 	}
 

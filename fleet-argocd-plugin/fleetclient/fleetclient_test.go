@@ -33,6 +33,11 @@ func desired(names ...string) map[string]string {
 	return m
 }
 
+// prune runs one listing where every desired Secret came from ListMemberships.
+func prune(g *PruneGuard, managed []string, d map[string]string) []string {
+	return g.SecretsToPrune(managed, d, len(d))
+}
+
 var allManaged = []string{hub, ae2, nane2, mon}
 
 func TestErrIfUnreachable(t *testing.T) {
@@ -59,7 +64,7 @@ func TestNewPruneGuardClampsToSafeMinimum(t *testing.T) {
 func TestPartialListingBelowMinNeverPrunes(t *testing.T) {
 	g := NewPruneGuard(4, 1)
 	for i := 0; i < 10; i++ {
-		if got := g.SecretsToPrune(allManaged, desired(nane2)); got != nil {
+		if got := prune(g, allManaged, desired(nane2)); got != nil {
 			t.Fatalf("listing %d: got %v, want nothing pruned", i, got)
 		}
 	}
@@ -71,7 +76,7 @@ func TestPartialListingBelowMinNeverPrunes(t *testing.T) {
 func TestEmptyListingNeverPrunesWithDefaults(t *testing.T) {
 	g := NewPruneGuard(DefaultMinMemberships, DefaultPruneGraceCycles)
 	for i := 0; i < 10; i++ {
-		if got := g.SecretsToPrune(allManaged, desired()); got != nil {
+		if got := prune(g, allManaged, desired()); got != nil {
 			t.Fatalf("listing %d: got %v, want nothing pruned", i, got)
 		}
 	}
@@ -81,11 +86,11 @@ func TestGraceCyclesDelayPrune(t *testing.T) {
 	g := NewPruneGuard(1, 3)
 	listing := desired(hub, nane2, mon)
 	for i := 1; i <= 2; i++ {
-		if got := g.SecretsToPrune(allManaged, listing); got != nil {
+		if got := prune(g, allManaged, listing); got != nil {
 			t.Fatalf("listing %d: got %v, want nothing pruned yet", i, got)
 		}
 	}
-	if got := g.SecretsToPrune(allManaged, listing); !reflect.DeepEqual(got, []string{ae2}) {
+	if got := prune(g, allManaged, listing); !reflect.DeepEqual(got, []string{ae2}) {
 		t.Fatalf("listing 3: got %v, want [%s]", got, ae2)
 	}
 }
@@ -94,14 +99,14 @@ func TestReappearanceResetsCounter(t *testing.T) {
 	g := NewPruneGuard(1, 3)
 	without := desired(hub, nane2, mon)
 	full := desired(hub, ae2, nane2, mon)
-	g.SecretsToPrune(allManaged, without)
-	g.SecretsToPrune(allManaged, without)
-	g.SecretsToPrune(allManaged, full)
+	prune(g, allManaged, without)
+	prune(g, allManaged, without)
+	prune(g, allManaged, full)
 	if _, ok := g.missing[ae2]; ok {
 		t.Fatalf("counter for %s not reset after reappearing: %v", ae2, g.missing)
 	}
 	for i := 1; i <= 2; i++ {
-		if got := g.SecretsToPrune(allManaged, without); got != nil {
+		if got := prune(g, allManaged, without); got != nil {
 			t.Fatalf("listing %d after reset: got %v, want nothing pruned", i, got)
 		}
 	}
@@ -110,8 +115,8 @@ func TestReappearanceResetsCounter(t *testing.T) {
 func TestBelowMinListingDoesNotResetOrAdvance(t *testing.T) {
 	g := NewPruneGuard(2, 3)
 	without := desired(hub, nane2, mon)
-	g.SecretsToPrune(allManaged, without)
-	g.SecretsToPrune(allManaged, desired(nane2))
+	prune(g, allManaged, without)
+	prune(g, allManaged, desired(nane2))
 	if g.missing[ae2] != 1 {
 		t.Fatalf("below-min listing changed counter: got %d, want 1", g.missing[ae2])
 	}
@@ -124,15 +129,15 @@ func TestBelowMinListingResetsPresentMembers(t *testing.T) {
 	g := NewPruneGuard(2, 3)
 	managed := []string{hub, ae2, nane2}
 	without := desired(hub, nane2)
-	g.SecretsToPrune(managed, without)
-	g.SecretsToPrune(managed, without)
-	if got := g.SecretsToPrune(managed, desired(ae2)); got != nil {
+	prune(g, managed, without)
+	prune(g, managed, without)
+	if got := prune(g, managed, desired(ae2)); got != nil {
 		t.Fatalf("below-min listing: got %v, want nothing pruned", got)
 	}
 	if _, ok := g.missing[ae2]; ok {
 		t.Fatalf("below-min listing containing %s did not reset its counter: %v", ae2, g.missing)
 	}
-	if got := g.SecretsToPrune(managed, without); got != nil {
+	if got := prune(g, managed, without); got != nil {
 		t.Fatalf("first absence after reappearing: got %v, want nothing pruned", got)
 	}
 	if g.missing[ae2] != 1 {
@@ -140,10 +145,46 @@ func TestBelowMinListingResetsPresentMembers(t *testing.T) {
 	}
 }
 
+// Copilot review on PR #2 (685cede): absent, absent, present with a failed
+// Kubernetes apply, absent. Observe runs before the apply, so the present
+// listing still restarts the streak and the fourth listing does not prune.
+func TestObserveSurvivesFailedReconcile(t *testing.T) {
+	g := NewPruneGuard(1, 3)
+	without := desired(hub, nane2, mon)
+	prune(g, allManaged, without)
+	prune(g, allManaged, without)
+	// Listing 3: ae2 present; reconcileClusterSecrets observes, then applySecrets fails.
+	g.Observe(desired(hub, ae2, nane2, mon))
+	if got := prune(g, allManaged, without); got != nil {
+		t.Fatalf("first absence after a failed reconcile: got %v, want nothing pruned", got)
+	}
+	if g.missing[ae2] != 1 {
+		t.Fatalf("counter after reappearing: got %d, want 1", g.missing[ae2])
+	}
+}
+
+// Copilot review on PR #2 (685cede): one listed membership plus two
+// binding-only memberships must not satisfy MIN_MEMBERSHIPS=3.
+func TestBindingOnlyMembershipsDoNotSatisfyMin(t *testing.T) {
+	g := NewPruneGuard(3, 1)
+	withBindingOnly := desired(hub, nane2, mon)
+	for i := 0; i < 5; i++ {
+		if got := g.SecretsToPrune(allManaged, withBindingOnly, 1); got != nil {
+			t.Fatalf("listing %d: got %v, want nothing pruned", i, got)
+		}
+	}
+	if len(g.missing) != 0 {
+		t.Fatalf("below-min listings must not advance counters, got %v", g.missing)
+	}
+	if got := g.SecretsToPrune(allManaged, withBindingOnly, 3); !reflect.DeepEqual(got, []string{ae2}) {
+		t.Fatalf("full listing: got %v, want [%s]", got, ae2)
+	}
+}
+
 func TestForgetAndOutOfBandDeletionClearCounters(t *testing.T) {
 	g := NewPruneGuard(1, 1)
 	without := desired(hub, nane2, mon)
-	if got := g.SecretsToPrune(allManaged, without); !reflect.DeepEqual(got, []string{ae2}) {
+	if got := prune(g, allManaged, without); !reflect.DeepEqual(got, []string{ae2}) {
 		t.Fatalf("got %v, want [%s]", got, ae2)
 	}
 	g.Forget(ae2)
@@ -151,8 +192,8 @@ func TestForgetAndOutOfBandDeletionClearCounters(t *testing.T) {
 		t.Fatalf("Forget left a counter: %v", g.missing)
 	}
 	g2 := NewPruneGuard(1, 3)
-	g2.SecretsToPrune(allManaged, without)
-	g2.SecretsToPrune([]string{hub, nane2, mon}, without)
+	prune(g2, allManaged, without)
+	prune(g2, []string{hub, nane2, mon}, without)
 	if len(g2.missing) != 0 {
 		t.Fatalf("Secret gone from managed set kept a counter: %v", g2.missing)
 	}
@@ -161,8 +202,8 @@ func TestForgetAndOutOfBandDeletionClearCounters(t *testing.T) {
 func TestDecommissionedMembershipIsPruned(t *testing.T) {
 	g := NewPruneGuard(3, 2)
 	listing := desired(hub, nane2, mon)
-	g.SecretsToPrune(allManaged, listing)
-	got := g.SecretsToPrune(allManaged, listing)
+	prune(g, allManaged, listing)
+	got := prune(g, allManaged, listing)
 	if !reflect.DeepEqual(got, []string{ae2}) {
 		t.Fatalf("got %v, want [%s]", got, ae2)
 	}
