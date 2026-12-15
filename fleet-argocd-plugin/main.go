@@ -21,6 +21,7 @@ import (
 	"log"      // logging messages to the console.
 	"net/http" // Used for build HTTP servers and clients.
 	"os"
+	"strconv"
 )
 
 var fleetSync *fleetclient.FleetSync
@@ -35,10 +36,14 @@ func main() {
 	if portNum == "" {
 		log.Fatal("ENV var PORT not found")
 	}
+	minMemberships := intFromEnv("MIN_MEMBERSHIPS", fleetclient.DefaultMinMemberships)
+	pruneGraceCycles := intFromEnv("PRUNE_GRACE_CYCLES", fleetclient.DefaultPruneGraceCycles)
+	guard := fleetclient.NewPruneGuard(minMemberships, pruneGraceCycles)
+	log.Printf("Prune guard: MIN_MEMBERSHIPS=%d PRUNE_GRACE_CYCLES=%d\n", guard.MinMemberships, guard.GraceCycles)
 	// Start fleet client.
 	ctx := context.Background()
 	var err error
-	fleetSync, err = fleetclient.NewFleetSync(ctx, projectNum)
+	fleetSync, err = fleetclient.NewFleetSync(ctx, projectNum, guard)
 	if err != nil {
 		fmt.Printf("Error creating fleet client: %v\n", err)
 		log.Fatal(err)
@@ -51,6 +56,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+// intFromEnv returns the integer value of env var name, or def when it is unset.
+// A set but non-integer value is fatal, so a typo cannot silently fall back to a
+// weaker prune guard.
+func intFromEnv(name string, def int) int {
+	raw, ok := os.LookupEnv(name)
+	if !ok || raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		log.Fatalf("ENV var %s=%q is not an integer: %v", name, raw, err)
+	}
+	return v
 }
 
 // PluginRequest is the request object sent to the plugin generator service.
